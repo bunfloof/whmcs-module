@@ -609,6 +609,14 @@ function calagopus_CreateAccount(array $params): string
                 'location_uuids' => $locations,
                 'allow_overallocation' => false,
             ];
+            
+            if (calagopus_OptionEnabled($params, 'dedicated_ip')) {
+                $serverPayload['deployment']['allocations'] = [
+                    'dedicated' => true,
+                    'primary' => ['start_port' => 25565, 'end_port' => 25565],
+                    'additional' => [],
+                ];
+            }
 
             $server = $api->deployServer($serverPayload);
         }
