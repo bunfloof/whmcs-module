@@ -667,6 +667,7 @@ function calagopus_UnsuspendAccount(array $params): string
  */
 function calagopus_SetSuspended(array $params, bool $suspended): string
 {
+    $locked = calagopus_BillingLock($params);
     try {
         $api = calagopus_API($params);
         $serverUuid = calagopus_GetServerUuid($api, $params);
@@ -695,11 +696,14 @@ function calagopus_SetSuspended(array $params, bool $suspended): string
     } catch (\Exception $e) {
         logModuleCall('calagopus', $suspended ? 'SuspendAccount' : 'UnsuspendAccount', $params, $e->getMessage(), $e->getTraceAsString());
         return $e->getMessage();
+    } finally {
+        calagopus_BillingUnlock($params, $locked);
     }
 }
 
 function calagopus_TerminateAccount(array $params): string
 {
+    $locked = calagopus_BillingLock($params);
     try {
         $api = calagopus_API($params);
         $serverUuid = calagopus_GetServerUuid($api, $params);
@@ -719,6 +723,8 @@ function calagopus_TerminateAccount(array $params): string
     } catch (\Exception $e) {
         logModuleCall('calagopus', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
         return $e->getMessage();
+    } finally {
+        calagopus_BillingUnlock($params, $locked);
     }
 }
 
@@ -734,6 +740,7 @@ function calagopus_SubServers(CalagopusAPI $api, array $params, string $primaryU
 
 function calagopus_ChangePackage(array $params): string
 {
+    $locked = calagopus_BillingLock($params);
     try {
         $api = calagopus_API($params);
         $serverUuid = calagopus_GetServerUuid($api, $params);
@@ -744,21 +751,28 @@ function calagopus_ChangePackage(array $params): string
 
         $limits = calagopus_BuildLimits($params);
 
-        // A split service shares the plan: split servers keep their memory and disk and the
-        // primary gets what is left, instead of the whole plan on top of them. Only when the
-        // split servers alone no longer fit the new plan is everything scaled down.
-        $primary = Splitter::normalizeServer($api->getServer($serverUuid));
-        $subs = $primary ? Splitter::subServers($api, (string) (int) $params['serviceid'], $primary['owner']) : [];
-        if ($subs) {
-            $shares = Splitter::rebalanceForPlan($primary, $subs, $limits);
-            foreach ($subs as $sub) {
-                if (isset($shares['subs'][$sub['uuid']])) {
-                    $api->updateServer($sub['uuid'], ['limits' => Splitter::limitsPayload($sub, $shares['subs'][$sub['uuid']])]);
+        // A split service shares the plan, so the primary does not get the whole plan on top of
+        // its split servers. While everything still fits, the split servers keep their memory
+        // and disk and the primary takes the rest; when it no longer fits, every server gives
+        // up the same share (Splitter::rebalanceForPlan). Split servers are done first, so the
+        // servers together never hold more than the larger of the old and the new plan.
+        $server = $api->getServer($serverUuid);
+        $split = Splitter::planChange($api, (string) (int) $params['serviceid'], $server, $limits);
+        if ($split !== null) {
+            foreach ($split['subs'] as $sub) {
+                if (isset($split['shares']['subs'][$sub['uuid']])) {
+                    $api->updateServer($sub['uuid'], ['limits' => Splitter::limitsPayload($sub, $split['shares']['subs'][$sub['uuid']])]);
                 }
             }
-            $limits['memory'] = $shares['primary']['memory'];
-            $limits['disk'] = $shares['primary']['disk'];
+            $limits['memory'] = $split['shares']['primary']['memory'];
+            $limits['disk'] = $split['shares']['primary']['disk'];
         }
+
+        // The product's Docker image and egg settings only fit a server that runs the product's
+        // egg. A primary that was given another egg in the server splitter keeps its own.
+        $productEgg = strtolower(trim((string) calagopus_GetOption($params, 'egg_uuid')));
+        $serverEgg = strtolower((string) ($server['egg']['uuid'] ?? ''));
+        $ownEgg = $productEgg !== '' && $serverEgg !== '' && $serverEgg !== $productEgg;
 
         $updateData = [
             'limits' => $limits,
@@ -773,13 +787,13 @@ function calagopus_ChangePackage(array $params): string
         }
 
         $dockerImage = calagopus_GetOption($params, 'docker_image');
-        if ($dockerImage) {
+        if ($dockerImage && !$ownEgg) {
             $updateData['image'] = $dockerImage;
         }
 
         $api->updateServer($serverUuid, $updateData);
 
-        $variables = calagopus_ResolveVariables(
+        $variables = $ownEgg ? [] : calagopus_ResolveVariables(
             $api,
             $params,
             calagopus_GetOption($params, 'nest_uuid'),
@@ -793,6 +807,8 @@ function calagopus_ChangePackage(array $params): string
     } catch (\Exception $e) {
         logModuleCall('calagopus', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
         return $e->getMessage();
+    } finally {
+        calagopus_BillingUnlock($params, $locked);
     }
 }
 
@@ -1271,14 +1287,43 @@ function calagopus_SplitterView(CalagopusAPI $api, array $params, ?array $server
     ];
 }
 
-function calagopus_SplitterLock(int $serviceId): bool
+function calagopus_SplitterLock(int $serviceId, int $wait = 5): bool
 {
     try {
-        $row = Capsule::connection()->selectOne('SELECT GET_LOCK(?, 5) AS acquired', ['calagopus_splitter_' . $serviceId]);
+        $row = Capsule::connection()->selectOne('SELECT GET_LOCK(?, ' . max(0, min(60, $wait)) . ') AS acquired', ['calagopus_splitter_' . $serviceId]);
 
         return $row !== null && (int) $row->acquired === 1;
     } catch (\Throwable $e) {
         return false;
+    }
+}
+
+/**
+ * Suspend, unsuspend, terminate and change package wait for a splitter save on the same
+ * service to finish, and keep the next one out until they are done. Otherwise a save could
+ * add a server just after the split servers were listed (it would escape a suspension or a
+ * termination) or hand out memory against the old plan during a downgrade.
+ * These actions are never refused over the lock: when it cannot be had in time, or locks do
+ * not work at all, they run anyway.
+ */
+function calagopus_BillingLock(array $params): bool
+{
+    $serviceId = (int) ($params['serviceid'] ?? 0);
+    if ($serviceId < 1) {
+        return false;
+    }
+    $locked = calagopus_SplitterLock($serviceId, 30);
+    if (!$locked) {
+        logModuleCall('calagopus', 'Service lock', ['serviceid' => $serviceId], 'not acquired within 30 s, continuing without it');
+    }
+
+    return $locked;
+}
+
+function calagopus_BillingUnlock(array $params, bool $locked): void
+{
+    if ($locked) {
+        calagopus_SplitterUnlock((int) ($params['serviceid'] ?? 0));
     }
 }
 

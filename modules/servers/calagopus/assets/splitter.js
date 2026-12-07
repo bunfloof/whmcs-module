@@ -265,8 +265,8 @@
       '). Reload the page; if this message stays, contact support.'));
   }
 
-  // The state is JSON in <script type="application/json" id="cgs-state"> (in the preview and
-  // the tests: in the root's data-state attribute). Depending on what WHMCS does to template
+  // The state is JSON in the element with id "cgs-state" (in the preview and the tests: in
+  // the root's data-state attribute). Depending on what WHMCS does to template
   // variables it arrives as plain JSON, HTML-encoded or encoded twice, so HTML encoding is
   // taken off until the text parses. Strings inside the JSON never hold a real & (PHP writes
   // it as a JSON unicode escape), so this cannot change any value.

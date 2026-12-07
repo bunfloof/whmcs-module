@@ -449,6 +449,12 @@ class Splitter
         if (!hash_equals($state['rev'], $rev)) {
             return $stale;
         }
+        // WHMCS stops offering the splitter once a service is suspended. This covers the moment
+        // in between (and a primary suspended by hand in the panel): otherwise a save could add
+        // a server that is not suspended to a service that is.
+        if ($state['servers'][$state['primary']]['locked'] === 'suspended') {
+            return ['errors' => [self::error('This service is suspended and cannot be changed.')], 'stale' => false];
+        }
 
         $rows = $input['servers'] ?? null;
         $delete = $input['delete'] ?? [];
@@ -851,15 +857,61 @@ class Splitter
     // ─── Plan changes (upgrade / downgrade) ───────────────────────────────────
 
     /**
-     * Memory and disk each server should have after the plan changed to $planLimits.
-     * Split servers keep what they have and the primary takes the rest; only when the split
-     * servers alone no longer fit is everything scaled down in proportion.
+     * Everything a plan change needs for a service that has split servers: the primary, its
+     * split servers and the memory and disk each of them should have under $planLimits.
+     * Returns null when the service is not split, so it is treated like any other service.
+     *
+     * @param array $rawPrimary The primary as the panel returned it.
+     * @return array|null ['primary' => server, 'subs' => [server, ...], 'shares' => rebalanceForPlan()]
+     */
+    public static function planChange(CalagopusAPI $api, string $serviceId, array $rawPrimary, array $planLimits): ?array
+    {
+        $primary = self::normalizeServer($rawPrimary);
+        if ($primary === null) {
+            return null;
+        }
+        $subs = self::subServers($api, $serviceId, $primary['owner']);
+        if (!$subs) {
+            return null;
+        }
+
+        // What is stored on each server only matters when disk has to be taken away.
+        $disk = (int) ($planLimits['disk'] ?? 0);
+        $held = $primary['limits']['disk'];
+        foreach ($subs as $sub) {
+            $held += $sub['limits']['disk'];
+        }
+        if ($disk >= 1 && $held > $disk) {
+            $servers = [$primary['uuid'] => $primary];
+            foreach ($subs as $sub) {
+                $servers[$sub['uuid']] = $sub;
+            }
+            self::attachDiskUsage($api, $servers);
+            $primary = $servers[$primary['uuid']];
+            unset($servers[$primary['uuid']]);
+            $subs = array_values($servers);
+        }
+
+        return ['primary' => $primary, 'subs' => $subs, 'shares' => self::rebalanceForPlan($primary, $subs, $planLimits)];
+    }
+
+    /**
+     * Memory and disk each server should have after the plan changed to $planLimits, so that
+     * primary and split servers together hold exactly the plan again.
+     *
+     * While everything still fits (an upgrade, or a downgrade that only takes away what no
+     * server was given), split servers keep what they have and the primary takes the rest.
+     * When it no longer fits, every server, the primary included, gives up the same share.
+     * Disk is taken from the unused part first: no server goes below what it has stored
+     * ('disk_used' in MB, null when unknown) as long as the new plan can hold what all of
+     * them have stored together.
      *
      * @return array ['primary' => [memory, disk], 'subs' => [uuid => [memory, disk]]] (subs: changed ones only)
      */
     public static function rebalanceForPlan(array $primary, array $subs, array $planLimits): array
     {
         $result = ['primary' => [], 'subs' => []];
+        $subs = array_values($subs);
 
         foreach (['memory', 'disk'] as $resource) {
             $plan = (int) ($planLimits[$resource] ?? 0);
@@ -868,22 +920,32 @@ class Splitter
                 $subTotal += $sub['limits'][$resource];
             }
 
-            // Unlimited plan (0), or the split servers leave room: the primary gets the remainder.
-            if ($plan < 1 || $subTotal <= $plan - 1) {
-                $result['primary'][$resource] = $plan < 1 ? 0 : $plan - $subTotal;
+            // Unlimited plan (0): the primary is unlimited, the split servers stay as they are.
+            if ($plan < 1) {
+                $result['primary'][$resource] = 0;
+                continue;
+            }
+            // Everything still fits: the primary takes what the split servers leave.
+            if ($primary['limits'][$resource] + $subTotal <= $plan && $subTotal < $plan) {
+                $result['primary'][$resource] = $plan - $subTotal;
                 continue;
             }
 
-            $oldTotal = max(1, $primary['limits'][$resource]) + $subTotal;
-            $assigned = 0;
-            foreach ($subs as $sub) {
-                $value = max(1, intdiv($sub['limits'][$resource] * $plan, $oldTotal));
-                $assigned += $value;
-                if ($value !== $sub['limits'][$resource]) {
-                    $result['subs'][$sub['uuid']][$resource] = $value;
+            $sizes = [];
+            $floors = [];
+            foreach (array_merge([$primary], $subs) as $i => $server) {
+                $sizes[$i] = max(1, $server['limits'][$resource]);
+                $used = $resource === 'disk' ? ($server['disk_used'] ?? null) : null;
+                $floors[$i] = $used === null ? 0 : max(0, min($sizes[$i], (int) $used));
+            }
+            $values = self::shrinkToFit($sizes, $floors, $plan);
+
+            $result['primary'][$resource] = $values[0];
+            foreach ($subs as $i => $sub) {
+                if ($values[$i + 1] !== $sub['limits'][$resource]) {
+                    $result['subs'][$sub['uuid']][$resource] = $values[$i + 1];
                 }
             }
-            $result['primary'][$resource] = max(1, $plan - $assigned);
         }
 
         foreach ($subs as $sub) {
@@ -893,6 +955,66 @@ class Splitter
         }
 
         return $result;
+    }
+
+    /**
+     * Shrink $sizes (each at least 1, together more than $total) so that they add up to
+     * $total: every size keeps its floor and the same share of what it has above it. Nothing
+     * grows and nothing goes below 1. When the floors cannot be kept (together with at least
+     * 1 for everyone they are more than $total) they are dropped and every size keeps the
+     * same share of itself. What rounding leaves over is handed out one megabyte at a time,
+     * starting with the first size (the primary). The result never adds up to more than
+     * $total unless $total is smaller than the number of sizes.
+     *
+     * @param int[] $sizes  list
+     * @param int[] $floors list, same keys, 0 <= floor <= size
+     * @return int[] same keys as $sizes
+     */
+    public static function shrinkToFit(array $sizes, array $floors, int $total): array
+    {
+        $have = array_sum($sizes);
+        $spread = static function (array $floors) use ($sizes, $have, $total): ?array {
+            $kept = array_sum($floors);
+            if ($kept > $total || $kept >= $have) {
+                return null;
+            }
+            $values = [];
+            foreach ($sizes as $i => $size) {
+                $values[$i] = $floors[$i] + intdiv(($size - $floors[$i]) * ($total - $kept), $have - $kept);
+            }
+
+            return min($values) >= 1 ? $values : null;
+        };
+
+        // As asked; if that leaves a server with nothing, with a floor of at least 1 for each;
+        // if the floors do not fit at all, without them.
+        $values = $spread($floors)
+            ?? $spread(array_map(static fn (int $floor): int => max(1, $floor), $floors))
+            ?? array_map(static fn (int $size): int => max(1, intdiv($size * $total, max(1, $have))), $sizes);
+
+        $left = $total - array_sum($values);
+        foreach ($sizes as $i => $size) {
+            if ($left < 1) {
+                break;
+            }
+            $extra = min($left, $size - $values[$i]);
+            if ($extra > 0) {
+                $values[$i] += $extra;
+                $left -= $extra;
+            }
+        }
+        // Sizes that were raised to the minimum of 1 can put the sum over: the largest pay.
+        while ($left < 0) {
+            $largest = array_search(max($values), $values, true);
+            if ($values[$largest] <= 1) {
+                break;
+            }
+            $take = min(-$left, $values[$largest] - 1);
+            $values[$largest] -= $take;
+            $left += $take;
+        }
+
+        return $values;
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────────
