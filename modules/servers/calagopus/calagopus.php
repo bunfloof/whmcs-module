@@ -14,8 +14,12 @@ if (!defined('WHMCS')) {
 }
 
 require_once __DIR__ . '/lib/CalagopusAPI.php';
+require_once __DIR__ . '/lib/Splitter.php';
 
+use WHMCS\Database\Capsule;
 use WHMCS\Module\Server\Calagopus\CalagopusAPI;
+use WHMCS\Module\Server\Calagopus\Splitter;
+use WHMCS\Module\Server\Calagopus\SplitterException;
 
 /**
  * Build a CalagopusAPI instance from WHMCS server params.
@@ -648,23 +652,20 @@ function calagopus_CreateAccount(array $params): string
 
 function calagopus_SuspendAccount(array $params): string
 {
-    try {
-        $api = calagopus_API($params);
-        $serverUuid = calagopus_GetServerUuid($api, $params);
-
-        if (!$serverUuid) {
-            return 'Server not found.';
-        }
-
-        $api->suspendServer($serverUuid);
-        return 'success';
-    } catch (\Exception $e) {
-        logModuleCall('calagopus', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
-        return $e->getMessage();
-    }
+    return calagopus_SetSuspended($params, true);
 }
 
 function calagopus_UnsuspendAccount(array $params): string
+{
+    return calagopus_SetSuspended($params, false);
+}
+
+/**
+ * Suspend or unsuspend the service's server together with its split servers
+ * ("<service id>sub<N>"). The primary is handled first. A split server that fails is
+ * reported so WHMCS shows the action as failed and it can be run again.
+ */
+function calagopus_SetSuspended(array $params, bool $suspended): string
 {
     try {
         $api = calagopus_API($params);
@@ -674,10 +675,25 @@ function calagopus_UnsuspendAccount(array $params): string
             return 'Server not found.';
         }
 
-        $api->unsuspendServer($serverUuid);
+        $api->updateServer($serverUuid, ['suspended' => $suspended]);
+
+        $failed = [];
+        foreach (calagopus_SubServers($api, $params, $serverUuid) as $sub) {
+            try {
+                $api->updateServer($sub['uuid'], ['suspended' => $suspended]);
+            } catch (\Exception $e) {
+                $failed[] = $sub['external_id'];
+            }
+        }
+
+        if ($failed) {
+            return 'The primary server was ' . ($suspended ? 'suspended' : 'unsuspended')
+                . ', but these split servers failed: ' . implode(', ', $failed) . '. Run the command again.';
+        }
+
         return 'success';
     } catch (\Exception $e) {
-        logModuleCall('calagopus', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
+        logModuleCall('calagopus', $suspended ? 'SuspendAccount' : 'UnsuspendAccount', $params, $e->getMessage(), $e->getTraceAsString());
         return $e->getMessage();
     }
 }
@@ -692,12 +708,28 @@ function calagopus_TerminateAccount(array $params): string
             return 'Server not found.';
         }
 
+        // Split servers go first: they are found through the primary's owner, so the primary
+        // is only deleted once none of them is left behind.
+        foreach (calagopus_SubServers($api, $params, $serverUuid) as $sub) {
+            $api->deleteServer($sub['uuid'], false, true);
+        }
+
         $api->deleteServer($serverUuid, false, true);
         return 'success';
     } catch (\Exception $e) {
         logModuleCall('calagopus', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
         return $e->getMessage();
     }
+}
+
+/**
+ * The split servers that belong to this service, as reduced by Splitter::normalizeServer().
+ */
+function calagopus_SubServers(CalagopusAPI $api, array $params, string $primaryUuid): array
+{
+    $primary = $api->getServer($primaryUuid);
+
+    return Splitter::subServers($api, (string) (int) $params['serviceid'], (string) ($primary['owner']['uuid'] ?? ''));
 }
 
 function calagopus_ChangePackage(array $params): string
@@ -710,8 +742,26 @@ function calagopus_ChangePackage(array $params): string
             return 'Server not found.';
         }
 
+        $limits = calagopus_BuildLimits($params);
+
+        // A split service shares the plan: split servers keep their memory and disk and the
+        // primary gets what is left, instead of the whole plan on top of them. Only when the
+        // split servers alone no longer fit the new plan is everything scaled down.
+        $primary = Splitter::normalizeServer($api->getServer($serverUuid));
+        $subs = $primary ? Splitter::subServers($api, (string) (int) $params['serviceid'], $primary['owner']) : [];
+        if ($subs) {
+            $shares = Splitter::rebalanceForPlan($primary, $subs, $limits);
+            foreach ($subs as $sub) {
+                if (isset($shares['subs'][$sub['uuid']])) {
+                    $api->updateServer($sub['uuid'], ['limits' => Splitter::limitsPayload($sub, $shares['subs'][$sub['uuid']])]);
+                }
+            }
+            $limits['memory'] = $shares['primary']['memory'];
+            $limits['disk'] = $shares['primary']['disk'];
+        }
+
         $updateData = [
-            'limits' => calagopus_BuildLimits($params),
+            'limits' => $limits,
             'feature_limits' => calagopus_BuildFeatureLimits($params),
             'hugepages_passthrough_enabled' => calagopus_OptionEnabled($params, 'hugepages_passthrough'),
             'kvm_passthrough_enabled' => calagopus_OptionEnabled($params, 'kvm_passthrough'),
@@ -752,6 +802,7 @@ function calagopus_ClientArea(array $params): array
         'server' => null,
         'panelUrl' => null,
         'error' => null,
+        'splitter' => null,
     ];
 
     try {
@@ -774,6 +825,7 @@ function calagopus_ClientArea(array $params): array
                 'uptime' => ($usage['state'] ?? null) === 'running' ? calagopus_FormatUptime((int) ($usage['uptime'] ?? 0)) : null,
                 'includes' => calagopus_DescribeIncludes($server['feature_limits'] ?? []),
             ];
+            $vars['splitter'] = calagopus_SplitterView($api, $params, $server);
         }
     } catch (\Exception $e) {
         logModuleCall('calagopus', __FUNCTION__, ['serviceid' => $params['serviceid']], $e->getMessage(), $e->getTraceAsString());
@@ -1002,13 +1054,33 @@ function calagopus_AdminServicesTabFields(array $params): array
 
         $server = $api->getServer($serverUuid);
 
-        return [
+        $fields = [
             'Server UUID' => htmlspecialchars($server['uuid']),
             'Server Name' => htmlspecialchars($server['name']),
             'Node' => htmlspecialchars($server['node']['name'] ?? 'N/A'),
             'Owner' => htmlspecialchars(($server['owner']['name_first'] ?? '') . ' ' . ($server['owner']['name_last'] ?? '')),
             'Suspended' => $server['is_suspended'] ? 'Yes' : 'No',
         ];
+
+        $primary = Splitter::normalizeServer($server);
+        $subs = $primary ? Splitter::subServers($api, (string) (int) $params['serviceid'], $primary['owner']) : [];
+        if ($subs) {
+            $plan = calagopus_BuildLimits($params);
+            $memory = $primary['limits']['memory'];
+            $disk = $primary['limits']['disk'];
+            $names = [];
+            foreach ($subs as $sub) {
+                $memory += $sub['limits']['memory'];
+                $disk += $sub['limits']['disk'];
+                $names[] = $sub['external_id'];
+            }
+            $fields['Split Servers'] = htmlspecialchars(
+                count($subs) . ' (' . implode(', ', $names) . '). Allocated with the primary: '
+                . $memory . ' of ' . $plan['memory'] . ' MB memory, ' . $disk . ' of ' . $plan['disk'] . ' MB disk in the plan.'
+            );
+        }
+
+        return $fields;
     } catch (\Exception $e) {
         return ['Error' => htmlspecialchars($e->getMessage())];
     }
@@ -1026,16 +1098,335 @@ function calagopus_GetServerUuid(CalagopusAPI $api, array $params): ?string
         return $server['uuid'];
     }
 
-    if (!empty($params['customfields']['Server UUID'])) {
+    // The custom field is a fallback for servers linked by hand. Its value is not trusted:
+    // getServer() refuses anything that is not a UUID, and a server whose external id links
+    // it to a different service is never accepted as this service's server.
+    $fieldUuid = trim((string) ($params['customfields']['Server UUID'] ?? ''));
+    if ($fieldUuid !== '') {
         try {
-            $server = $api->getServer((string) $params['customfields']['Server UUID']);
-            if (!empty($server['uuid'])) {
+            $server = $api->getServer($fieldUuid);
+            $externalId = (string) ($server['external_id'] ?? '');
+            $serviceId = (string) (int) $params['serviceid'];
+            $linkedHere = $externalId === '' || $externalId === $serviceId
+                || preg_match('/\A' . preg_quote($serviceId, '/') . 'sub[0-9]+\z/', $externalId);
+            if (!empty($server['uuid']) && $linkedHere) {
                 return $server['uuid'];
             }
         } catch (\Exception $e) {
-            // Stale or missing.
+            // Stale, missing or malformed.
         }
     }
 
     return null;
+}
+
+// ─── Server splitter (client area) ────────────────────────────────────────────
+
+/**
+ * Module functions a client may call through clientarea.php?...&modop=custom&a=<name>.
+ */
+function calagopus_ClientAreaAllowedFunctions(): array
+{
+    return ['splitterSave'];
+}
+
+/**
+ * AJAX endpoint of the server splitter. WHMCS has already checked that the service belongs
+ * to the logged-in client; calagopus_SplitterHandleSave() checks everything again.
+ */
+function calagopus_splitterSave(array $params): array
+{
+    return ['jsonResponse' => calagopus_SplitterHandleSave($params)];
+}
+
+function calagopus_SplitterBoot(): void
+{
+    Splitter::$logger = static function (string $action, $request, $response): void {
+        logModuleCall('calagopus', 'Splitter ' . $action, $request, $response);
+    };
+
+    if (class_exists('\WHMCS\TransientData')) {
+        Splitter::$cacheGet = static function (string $key): ?string {
+            $value = \WHMCS\TransientData::getInstance()->retrieve($key);
+
+            return is_string($value) && $value !== '' ? $value : null;
+        };
+        Splitter::$cacheSet = static function (string $key, string $value, int $ttl): void {
+            \WHMCS\TransientData::getInstance()->store($key, $value, $ttl);
+        };
+    }
+}
+
+/**
+ * The WHMCS client the current session is acting as, or 0.
+ */
+function calagopus_SplitterClientId(): int
+{
+    if (class_exists('\WHMCS\Authentication\CurrentUser')) {
+        try {
+            $client = (new \WHMCS\Authentication\CurrentUser())->client();
+            if ($client) {
+                return (int) $client->id;
+            }
+        } catch (\Throwable $e) {
+            // Fall back to the session.
+        }
+    }
+
+    return (int) ($_SESSION['uid'] ?? 0);
+}
+
+/**
+ * Whether the splitter may be used on this service right now: switched on for the server
+ * entry (and product/client, if restricted), the session belongs to the service's owner,
+ * and the service is Active.
+ */
+function calagopus_SplitterAllowed(array $params, array $settings): bool
+{
+    $serviceId = (int) ($params['serviceid'] ?? 0);
+    $ownerId = (int) ($params['userid'] ?? $params['clientsdetails']['userid'] ?? 0);
+    $productId = (int) ($params['pid'] ?? $params['packageid'] ?? 0);
+
+    if ($serviceId < 1 || $ownerId < 1 || !Splitter::availableFor($settings, $productId, $ownerId)) {
+        return false;
+    }
+    if (calagopus_SplitterClientId() !== $ownerId) {
+        return false;
+    }
+
+    try {
+        $status = Capsule::table('tblhosting')->where('id', $serviceId)->where('userid', $ownerId)->value('domainstatus');
+    } catch (\Throwable $e) {
+        return false;
+    }
+
+    return $status === 'Active';
+}
+
+/**
+ * Per-session token that every splitter save must carry (in addition to WHMCS's own token).
+ */
+function calagopus_SplitterCsrf(): string
+{
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        return '';
+    }
+
+    $token = $_SESSION['calagopus_splitter_csrf'] ?? '';
+    if (!is_string($token) || !preg_match('/\A[0-9a-f]{64}\z/', $token)) {
+        $token = bin2hex(random_bytes(32));
+        $_SESSION['calagopus_splitter_csrf'] = $token;
+    }
+
+    return $token;
+}
+
+function calagopus_SplitterClientState(array $state, array $settings, array $params): array
+{
+    $client = Splitter::clientState($state, $settings);
+    $client['serviceId'] = (int) $params['serviceid'];
+    $client['csrf'] = calagopus_SplitterCsrf();
+    $client['token'] = function_exists('generate_token') ? (string) generate_token('plain') : '';
+
+    return $client;
+}
+
+/**
+ * Template variables for the splitter section of the client area, or null when the
+ * splitter is not offered for this service.
+ */
+function calagopus_SplitterView(CalagopusAPI $api, array $params, ?array $server = null): ?array
+{
+    $settings = Splitter::settings((string) ($params['serveraccesshash'] ?? ''));
+    if (!calagopus_SplitterAllowed($params, $settings)) {
+        return null;
+    }
+
+    try {
+        calagopus_SplitterBoot();
+        $state = Splitter::load($api, (string) (int) $params['serviceid'], calagopus_BuildLimits($params), $settings, $server);
+    } catch (SplitterException $e) {
+        return null;
+    } catch (\Exception $e) {
+        logModuleCall('calagopus', 'Splitter view', ['serviceid' => $params['serviceid']], $e->getMessage(), $e->getTraceAsString());
+        return ['error' => 'The server splitter is unavailable right now. Please try again later.'];
+    }
+
+    $css = (string) @file_get_contents(__DIR__ . '/assets/splitter.css');
+    $js = (string) @file_get_contents(__DIR__ . '/assets/splitter.js');
+    // Both are printed inside <style>/<script>; refuse a file that could close the tag.
+    if ($css === '' || $js === '' || stripos($css, '</style') !== false || stripos($js, '</script') !== false) {
+        return ['error' => 'The server splitter is unavailable right now. Please try again later.'];
+    }
+
+    return [
+        'error' => null,
+        // Printed into an HTML attribute by the template without further escaping.
+        'state' => htmlspecialchars((string) json_encode(
+            calagopus_SplitterClientState($state, $settings, $params),
+            JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE
+        ), ENT_QUOTES, 'UTF-8'),
+        'css' => $css,
+        'js' => $js,
+    ];
+}
+
+function calagopus_SplitterLock(int $serviceId): bool
+{
+    try {
+        $row = Capsule::connection()->selectOne('SELECT GET_LOCK(?, 5) AS acquired', ['calagopus_splitter_' . $serviceId]);
+
+        return $row !== null && (int) $row->acquired === 1;
+    } catch (\Throwable $e) {
+        return false;
+    }
+}
+
+function calagopus_SplitterUnlock(int $serviceId): void
+{
+    try {
+        Capsule::connection()->selectOne('SELECT RELEASE_LOCK(?) AS released', ['calagopus_splitter_' . $serviceId]);
+    } catch (\Throwable $e) {
+        // The lock ends with the database connection anyway.
+    }
+}
+
+/**
+ * Every save attempt, accepted or refused, goes to the WHMCS activity log, which records the
+ * client and the address it came from. Only text written here is logged, never request data.
+ */
+function calagopus_SplitterAudit(int $serviceId, int $clientId, string $what): void
+{
+    if (function_exists('logActivity')) {
+        try {
+            logActivity('Calagopus server splitter - Service ID: ' . $serviceId . ' - ' . $what, $clientId);
+        } catch (\Throwable $e) {
+            // The activity log must never break a save.
+        }
+    }
+}
+
+/**
+ * Validate and apply one save from the splitter page. Returns the JSON for the browser:
+ * {ok, message, errors: [{row, field, message}], state}. Every message is written here or
+ * in the Splitter class; panel responses and exception text are logged, never returned.
+ */
+function calagopus_SplitterHandleSave(array $params): array
+{
+    $fail = static fn (string $message): array => ['ok' => false, 'message' => $message, 'errors' => [], 'state' => null];
+
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        return $fail('Invalid request.');
+    }
+
+    $serviceId = (int) ($params['serviceid'] ?? 0);
+    $ownerId = (int) ($params['userid'] ?? $params['clientsdetails']['userid'] ?? 0);
+    $settings = Splitter::settings((string) ($params['serveraccesshash'] ?? ''));
+    if (!calagopus_SplitterAllowed($params, $settings)) {
+        calagopus_SplitterAudit($serviceId, $ownerId, 'save refused: not available to this session');
+
+        return $fail('The server splitter is not available for this service.');
+    }
+
+    $token = $_POST['splitter_token'] ?? null;
+    $known = $_SESSION['calagopus_splitter_csrf'] ?? null;
+    if (!is_string($token) || !is_string($known) || !preg_match('/\A[0-9a-f]{64}\z/', $known) || !hash_equals($known, $token)) {
+        calagopus_SplitterAudit($serviceId, $ownerId, 'save refused: missing or wrong form token');
+
+        return $fail('Your session has expired. Reload the page and try again.');
+    }
+
+    $now = time();
+    if ($now - (int) ($_SESSION['calagopus_splitter_last'] ?? 0) < 2) {
+        return $fail('Please wait a moment before saving again.');
+    }
+    $_SESSION['calagopus_splitter_last'] = $now;
+
+    // The payload is base64url, so it passes through WHMCS's input filtering unchanged.
+    $payload = $_POST['payload'] ?? null;
+    $json = is_string($payload) && preg_match('/\A[A-Za-z0-9_-]{1,40000}\z/', $payload)
+        ? base64_decode(str_pad(strtr($payload, '-_', '+/'), strlen($payload) + (4 - strlen($payload) % 4) % 4, '='), true)
+        : false;
+    $input = $json === false ? null : json_decode($json, true, 6);
+    if (!is_array($input)) {
+        calagopus_SplitterAudit($serviceId, $ownerId, 'save refused: malformed request');
+
+        return $fail('Invalid request.');
+    }
+
+    if (!calagopus_SplitterLock($serviceId)) {
+        return $fail('Another change to this service is in progress. Try again in a moment.');
+    }
+
+    $changed = false;
+    try {
+        calagopus_SplitterBoot();
+        $api = calagopus_API($params);
+        $limits = calagopus_BuildLimits($params);
+
+        $state = Splitter::load($api, (string) $serviceId, $limits, $settings);
+        $plan = Splitter::plan($state, $settings, $input);
+        if (isset($plan['errors'])) {
+            // The page checks the same rules before it sends anything, so a refusal here means
+            // the page was out of date or the request did not come from the page.
+            calagopus_SplitterAudit($serviceId, $ownerId, 'save refused: ' . ($plan['stale'] ? 'page out of date' : 'did not pass validation'));
+
+            return [
+                'ok' => false,
+                'message' => '',
+                'errors' => $plan['errors'],
+                'state' => $plan['stale'] ? calagopus_SplitterClientState($state, $settings, $params) : null,
+            ];
+        }
+
+        $changed = true;
+        $result = Splitter::apply($api, $state, $settings, $plan['ops'], [
+            'limits' => $limits,
+            'feature_limits' => calagopus_BuildFeatureLimits($params),
+            'start_on_completion' => calagopus_OptionEnabled($params, 'start_on_completion'),
+            'backup_configuration_uuid' => calagopus_GetOption($params, 'backup_configuration_uuid'),
+        ]);
+
+        if ($result['done']['primary'] > 0) {
+            try {
+                localAPI('UpdateClientProduct', [
+                    'serviceid' => $serviceId,
+                    'customfields' => base64_encode(serialize([
+                        'Server UUID' => $result['primary'],
+                        'Server ID' => substr($result['primary'], 0, 8),
+                    ])),
+                ]);
+            } catch (\Exception $e) {
+                // Non-fatal: the server is found by its external id.
+            }
+        }
+
+        calagopus_SplitterAudit($serviceId, $ownerId, sprintf(
+            'updated %d, deleted %d, created %d, primary changed: %s%s',
+            $result['done']['update'],
+            $result['done']['delete'],
+            $result['done']['create'],
+            $result['done']['primary'] ? 'yes' : 'no',
+            $result['error'] === null ? '' : ' - stopped on an error'
+        ));
+
+        $fresh = Splitter::load($api, (string) $serviceId, $limits, $settings);
+
+        return [
+            'ok' => $result['error'] === null,
+            'message' => $result['error'] ?? 'Saved.',
+            'errors' => [],
+            'state' => calagopus_SplitterClientState($fresh, $settings, $params),
+        ];
+    } catch (SplitterException $e) {
+        return $fail($e->getMessage());
+    } catch (\Throwable $e) {
+        logModuleCall('calagopus', 'Splitter save', ['serviceid' => $serviceId], $e->getMessage(), $e->getTraceAsString());
+
+        return $fail($changed
+            ? 'Your changes were sent, but the result could not be read back. Reload the page to see the current state.'
+            : 'The panel could not be reached. Nothing was changed.');
+    } finally {
+        calagopus_SplitterUnlock($serviceId);
+    }
 }

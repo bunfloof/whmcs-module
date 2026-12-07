@@ -13,6 +13,27 @@ class CalagopusAPI
         $this->apiKey = $apiKey;
     }
 
+    public function getBaseUrl(): string
+    {
+        return $this->baseUrl;
+    }
+
+    /**
+     * Guard for every identifier that becomes part of a request path. Panel identifiers are
+     * UUIDs (or the 8-character short form), so anything else is refused before a URL is
+     * built. Without this, a value such as "../users" taken from a custom field or
+     * configurable option would be sent to a different admin endpoint.
+     */
+    public static function id(string $value): string
+    {
+        $value = strtolower(trim($value));
+        if (!preg_match('/\A(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\z/', $value)) {
+            throw new \InvalidArgumentException('Invalid panel identifier.');
+        }
+
+        return $value;
+    }
+
     /**
      * Make a GET request to the Calagopus API.
      */
@@ -106,10 +127,10 @@ class CalagopusAPI
             if (isset($decoded['errors']) && is_array($decoded['errors'])) {
                 $errorMsg .= ': ' . implode(', ', $decoded['errors']);
             }
-            throw new \Exception($errorMsg);
+            throw new \Exception($errorMsg, $httpCode);
         }
 
-        return $decoded ?? [];
+        return is_array($decoded) ? $decoded : [];
     }
 
     /**
@@ -118,10 +139,10 @@ class CalagopusAPI
     public function getUserByExternalId(string $externalId): ?array
     {
         try {
-            $response = $this->get('/api/admin/users/external/' . urlencode($externalId));
+            $response = $this->get('/api/admin/users/external/' . rawurlencode($externalId));
             return $response['user'] ?? null;
         } catch (\Exception $e) {
-            if (str_contains($e->getMessage(), '404')) {
+            if ($e->getCode() === 404) {
                 return null;
             }
             throw $e;
@@ -155,7 +176,7 @@ class CalagopusAPI
      */
     public function updateUser(string $userUuid, array $data): array
     {
-        return $this->patch('/api/admin/users/' . $userUuid, $data);
+        return $this->patch('/api/admin/users/' . self::id($userUuid), $data);
     }
 
     /**
@@ -163,7 +184,7 @@ class CalagopusAPI
      */
     public function deleteUser(string $userUuid): array
     {
-        return $this->delete('/api/admin/users/' . $userUuid);
+        return $this->delete('/api/admin/users/' . self::id($userUuid));
     }
 
     /**
@@ -174,7 +195,7 @@ class CalagopusAPI
         $servers = [];
 
         for ($page = 1; $page <= 50; $page++) {
-            $response = $this->get('/api/admin/users/' . $userUuid . '/servers', [
+            $response = $this->get('/api/admin/users/' . self::id($userUuid) . '/servers', [
                 'owned' => 'true',
                 'page' => $page,
                 'per_page' => 100,
@@ -275,7 +296,7 @@ class CalagopusAPI
      */
     public function getServer(string $serverUuid): array
     {
-        $response = $this->get('/api/admin/servers/' . $serverUuid);
+        $response = $this->get('/api/admin/servers/' . self::id($serverUuid));
         return $response['server'];
     }
 
@@ -285,10 +306,11 @@ class CalagopusAPI
     public function getServerByExternalId(string $externalId): ?array
     {
         try {
-            $response = $this->get('/api/admin/servers/external/' . urlencode($externalId));
+            $response = $this->get('/api/admin/servers/external/' . rawurlencode($externalId));
             return $response['server'] ?? null;
         } catch (\Exception $e) {
-            if (str_contains($e->getMessage(), '404')) {
+            // Only a real "not found" answer counts; any other failure must not look like a free id.
+            if ($e->getCode() === 404) {
                 return null;
             }
             throw $e;
@@ -300,7 +322,7 @@ class CalagopusAPI
      */
     public function updateServer(string $serverUuid, array $data): array
     {
-        return $this->patch('/api/admin/servers/' . $serverUuid, $data);
+        return $this->patch('/api/admin/servers/' . self::id($serverUuid), $data);
     }
 
     /**
@@ -324,7 +346,7 @@ class CalagopusAPI
      */
     public function deleteServer(string $serverUuid, bool $force = false, bool $deleteBackups = true): array
     {
-        return $this->delete('/api/admin/servers/' . $serverUuid, [
+        return $this->delete('/api/admin/servers/' . self::id($serverUuid), [
             'force' => $force,
             'delete_backups' => $deleteBackups,
         ]);
@@ -362,7 +384,7 @@ class CalagopusAPI
      */
     public function getEggs(string $nestUuid): array
     {
-        $response = $this->get('/api/admin/nests/' . $nestUuid . '/eggs', [
+        $response = $this->get('/api/admin/nests/' . self::id($nestUuid) . '/eggs', [
             'page' => 1,
             'per_page' => 100,
         ]);
@@ -374,7 +396,7 @@ class CalagopusAPI
      */
     public function getEggVariables(string $nestUuid, string $eggUuid): array
     {
-        $response = $this->get('/api/admin/nests/' . $nestUuid . '/eggs/' . $eggUuid . '/variables');
+        $response = $this->get('/api/admin/nests/' . self::id($nestUuid) . '/eggs/' . self::id($eggUuid) . '/variables');
         return $response['variables'] ?? [];
     }
 
@@ -383,7 +405,7 @@ class CalagopusAPI
      */
     public function getAvailableAllocations(string $nodeUuid): array
     {
-        $response = $this->get('/api/admin/nodes/' . $nodeUuid . '/allocations/available', [
+        $response = $this->get('/api/admin/nodes/' . self::id($nodeUuid) . '/allocations/available', [
             'page' => 1,
             'per_page' => 100,
         ]);
@@ -391,11 +413,25 @@ class CalagopusAPI
     }
 
     /**
+     * One page (100 entries, ordered by IP and port) of a node's free allocations.
+     */
+    public function getAvailableAllocationsPage(string $nodeUuid, int $page): array
+    {
+        $response = $this->get('/api/admin/nodes/' . self::id($nodeUuid) . '/allocations/available', [
+            'page' => max(1, $page),
+            'per_page' => 100,
+        ]);
+        $data = $response['allocations']['data'] ?? [];
+
+        return is_array($data) ? $data : [];
+    }
+
+    /**
      * List nodes in a location.
      */
     public function getNodesByLocation(string $locationUuid): array
     {
-        $response = $this->get('/api/admin/locations/' . $locationUuid . '/nodes', [
+        $response = $this->get('/api/admin/locations/' . self::id($locationUuid) . '/nodes', [
             'page' => 1,
             'per_page' => 100,
         ]);
@@ -407,7 +443,7 @@ class CalagopusAPI
      */
     public function getServerVariables(string $serverUuid): array
     {
-        $response = $this->get('/api/admin/servers/' . $serverUuid . '/variables');
+        $response = $this->get('/api/admin/servers/' . self::id($serverUuid) . '/variables');
         return $response['variables'] ?? [];
     }
 
@@ -416,7 +452,7 @@ class CalagopusAPI
      */
     public function updateServerVariables(string $serverUuid, array $variables): array
     {
-        return $this->put('/api/admin/servers/' . $serverUuid . '/variables', [
+        return $this->put('/api/admin/servers/' . self::id($serverUuid) . '/variables', [
             'variables' => $variables,
         ]);
     }
@@ -426,7 +462,7 @@ class CalagopusAPI
      */
     public function getEgg(string $nestUuid, string $eggUuid): array
     {
-        $response = $this->get('/api/admin/nests/' . $nestUuid . '/eggs/' . $eggUuid);
+        $response = $this->get('/api/admin/nests/' . self::id($nestUuid) . '/eggs/' . self::id($eggUuid));
         return $response['egg'];
     }
 
@@ -435,7 +471,7 @@ class CalagopusAPI
      */
     public function getNodeServerResources(string $nodeUuid): array
     {
-        $response = $this->get('/api/admin/nodes/' . $nodeUuid . '/servers/resources');
+        $response = $this->get('/api/admin/nodes/' . self::id($nodeUuid) . '/servers/resources');
         return $response['resources'] ?? [];
     }
 

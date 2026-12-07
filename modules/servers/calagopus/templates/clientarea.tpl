@@ -74,5 +74,24 @@
                 });
             });
         </script>
+
+        {if $splitter}
+            {if $splitter.error}
+                <p class="text-muted small mt-3 mb-0">{$splitter.error|escape}</p>
+            {else}
+                {* The sentence inside the div is replaced by the page script; it only stays
+                   visible when that script did not run.
+                   The state travels as JSON in its own script element, not in an attribute:
+                   WHMCS may decode HTML entities in template variables, which would end an
+                   attribute at the first quote. The JSON itself never contains < > & ' or "
+                   inside strings (PHP writes them as \uXXXX), so it cannot leave the element
+                   whether or not it arrives HTML-encoded; the page script reads both forms.
+                   css and js are the module's own files. *}
+                <div id="cgs-root" class="cgs"><span class="cgs-muted">The server splitter did not start (it needs JavaScript). Reload the page; if this message stays, contact support.</span></div>
+                <script type="application/json" id="cgs-state">{$splitter.state nofilter}</script>
+                <style>{$splitter.css nofilter}</style>
+                <script>{$splitter.js nofilter}</script>
+            {/if}
+        {/if}
     {/if}
 </div>
