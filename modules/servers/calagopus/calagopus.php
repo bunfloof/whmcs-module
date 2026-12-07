@@ -615,8 +615,10 @@ function calagopus_CreateAccount(array $params): string
             ];
             
             if (calagopus_OptionEnabled($params, 'dedicated_ip')) {
+                // Any free 25565 port, which is what the order form's stock check counts.
+                // 'dedicated' => true would also demand an IP that no other server is on.
                 $serverPayload['deployment']['allocations'] = [
-                    'dedicated' => true,
+                    'dedicated' => false,
                     'primary' => ['start_port' => 25565, 'end_port' => 25565],
                     'additional' => [],
                 ];
@@ -662,7 +664,7 @@ function calagopus_UnsuspendAccount(array $params): string
 
 /**
  * Suspend or unsuspend the service's server together with its split servers
- * ("<service id>sub<N>"). The primary is handled first. A split server that fails is
+ * ("<service id>sub<N>"). The primary is handled first; a split server that fails is
  * reported so WHMCS shows the action as failed and it can be run again.
  */
 function calagopus_SetSuspended(array $params, bool $suspended): string
