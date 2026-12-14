@@ -94,7 +94,7 @@ class Splitter
             'min_memory' => $int('splitter_min_memory', 1, 1, self::MAX_MB),
             'min_disk' => $int('splitter_min_disk', 1, 1, self::MAX_MB),
             'sub_cpu' => $int('splitter_sub_cpu', 999, 1, 100000),
-            'sub_backups' => $int('splitter_sub_backups', 3, 0, 1000),
+            'sub_backups' => $int('splitter_sub_backups', 30, 0, 1000),
             'port_min' => $ports[0],
             'port_max' => $ports[1],
             'fallback_min_ports' => $int('splitter_fallback_min_ports', 12, 1, 10000),
